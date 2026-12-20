@@ -14,6 +14,7 @@ import { loadCustomProviders, curatedProviders, buildProvider, withAdditionalMod
 import { readConnections, authTarget, connectionKeyUsable, readAuth } from "./connections.js";
 import { formatFromModelName, formatFromTemplate, parsePromptFormat, promptFormatById, renderPrompt, stopStrings, type PromptFormat } from "./providers/prompt-formats.js";
 import { capCacheRefreshPayload } from "./providers/cache-refresh.js";
+import { chainPayload, routeResponseFormat } from "./providers/response-format.js";
 import { withFlexTier } from "./providers/service-tier.js";
 import { cacheStreamOptions, type CacheRequest } from "./providers/prompt-cache.js";
 import { log } from "./logger.js";
@@ -1025,6 +1026,10 @@ export class UserModelService {
       const rewrite = cacheOptions.onPayload;
       cacheOptions.onPayload = (payload: unknown) => capCacheRefreshPayload(model.api, rewrite ? rewrite(payload) : payload);
     }
+    // a schema reply format goes where this transport reads it
+    const routed = routeResponseFormat(model.api, req.presetParams?.params);
+    if (routed.onPayload) cacheOptions.onPayload = chainPayload(cacheOptions.onPayload, routed.onPayload);
+    const samplerParams = routed.params;
     // text-completion connections never reach pi-ai: the chat turns flatten
     // into a single prompt and stream back through the same callbacks
     if (this.textCompletions.has(model.provider)) {
@@ -1129,8 +1134,8 @@ export class UserModelService {
       genOpts.thinkingBudget = req.thinkingBudget;
     if (req.presetParams?.temperature != null) genOpts.temperature = req.presetParams.temperature;
     if (req.presetParams?.max_tokens != null) genOpts.maxTokens = req.presetParams.max_tokens;
-    if (req.presetParams?.params && Object.keys(req.presetParams.params).length > 0)
-      genOpts.samplingParams = req.presetParams.params;
+    if (samplerParams && Object.keys(samplerParams).length > 0) genOpts.samplingParams = samplerParams;
+    if (routed.onPayload) genOpts.responseFormat = "json_schema";
     if (allTools.length && hasToolExec) genOpts.tools = allTools.map((t) => t.name);
     if (req.reasoningTags?.open && req.reasoningTags?.close) genOpts.parseThinking = `${req.reasoningTags.open}…${req.reasoningTags.close}`;
     llmLogRequest(req.source, {
@@ -1260,9 +1265,7 @@ export class UserModelService {
         ...(forcedChoice ? ({ toolChoice: forcedChoice } as never) : {}),
         ...(req.presetParams?.temperature != null ? { temperature: req.presetParams.temperature } : {}),
         ...(req.presetParams?.max_tokens != null ? { maxTokens: req.presetParams.max_tokens } : {}),
-        ...(req.presetParams?.params && Object.keys(req.presetParams.params).length > 0
-          ? { samplingParams: req.presetParams.params }
-          : {}),
+        ...(samplerParams && Object.keys(samplerParams).length > 0 ? { samplingParams: samplerParams } : {}),
         ...(req.signal ? ({ signal: req.signal } as never) : {}),
         // key provider prompt caching (set when a cache session exists)
         sessionId,
@@ -1463,11 +1466,13 @@ export class UserModelService {
     if (this.textCompletions.has(model.provider)) return null;
     const { context, toolChoice } = req.build(model);
     const level = req.reasoning === "med" ? "medium" : req.reasoning;
+    const routed = routeResponseFormat(model.api, req.params);
     const options: Record<string, unknown> = {
       ...(level && level !== "off" ? { reasoning: level } : {}),
       ...(req.temperature != null ? { temperature: req.temperature } : {}),
       ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
-      ...(req.params && Object.keys(req.params).length > 0 ? { samplingParams: req.params } : {}),
+      ...(routed.params && Object.keys(routed.params).length > 0 ? { samplingParams: routed.params } : {}),
+      ...(routed.onPayload ? { onPayload: routed.onPayload } : {}),
       ...(toolChoice !== undefined ? { toolChoice } : {}),
     };
     const ref = `${model.provider}/${model.id}`;

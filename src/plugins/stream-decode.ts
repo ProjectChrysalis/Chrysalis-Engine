@@ -1,14 +1,16 @@
 /**
  * Live decoder for a streaming wire format that wraps the real text in JSON
  * string fields (structured output). A request patch asks for it with
- * `streamDecode: { field }` or `{ fields: [...] }` plus optional literal
- * replacements; the runtime feeds provider deltas in and re-emits the decoded
+ * `streamDecode: { field }` or `{ fields: [...] }` plus an optional separator
+ * between fields and literal replacements; the runtime feeds provider deltas in and re-emits the decoded
  * text, so the live bubble shows what the final result will commit instead of
  * the wire format.
  */
 export interface StreamDecodeSpec {
   /** The string properties to decode, in wire order. */
   fields: string[];
+  /** Text placed between two selected fields that both have content. */
+  join?: string;
   /** Literal replacements applied to the decoded text (e.g. a newline token
    *  back to a newline). A sequence split across deltas holds back its tail
    *  until it can be decided. */
@@ -23,7 +25,7 @@ export function normalizeStreamDecodeSpec(raw: unknown): StreamDecodeSpec | null
   const single = (raw as { field?: unknown }).field;
   const list = Array.isArray(rawFields) ? rawFields : typeof single === "string" ? [single] : [];
   const fields: string[] = [];
-  for (const entry of list.slice(0, 4)) {
+  for (const entry of list.slice(0, 8)) {
     if (typeof entry !== "string" || !/^[A-Za-z0-9_]{1,64}$/.test(entry)) return null;
     fields.push(entry);
   }
@@ -40,7 +42,9 @@ export function normalizeStreamDecodeSpec(raw: unknown): StreamDecodeSpec | null
       replace.push({ from, to });
     }
   }
-  return replace.length ? { fields, replace } : { fields };
+  const rawJoin = (raw as { join?: unknown }).join;
+  const join = typeof rawJoin === "string" && rawJoin.length <= 16 ? rawJoin : "";
+  return { fields, ...(join ? { join } : {}), ...(replace.length ? { replace } : {}) };
 }
 
 const ESCAPES: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
@@ -51,10 +55,14 @@ const MAX_DEPTH = 128;
 
 export class JsonFieldStreamDecoder {
   private mode: "head" | "json" | "pass" | "done" = "head";
+  /** Leading fence progress: backticks seen (1-3), 4 in the language tag, 5 past it. */
+  private fence = 0;
   private stack: Container[] = [];
   private string: "key" | "value" | null = null;
   private key = "";
   private selected = false;
+  private fieldText = false;
+  private anyText = false;
   private found = false;
   private seen = new Set<string>();
   private escape = "";
@@ -84,8 +92,14 @@ export class JsonFieldStreamDecoder {
         else this.omitted += ch.length;
       }
       if (this.mode === "head") {
-        if (/\s/.test(ch)) continue;
-        if (ch !== "{") {
+        // a leading code fence (```json and newline) is wrapping, not text
+        if (ch === "`" && this.fence < 3) { this.fence++; continue; }
+        if (this.fence === 3 || this.fence === 4) {
+          if (/[A-Za-z0-9_-]/.test(ch)) { this.fence = 4; continue; }
+          if (/\s/.test(ch)) { this.fence = 5; continue; }
+        }
+        if (/\s/.test(ch) && (this.fence === 0 || this.fence === 5)) continue;
+        if (ch !== "{" || this.fence === 1 || this.fence === 2) {
           this.mode = "pass";
           this.output += this.fallback;
           this.fallback = "";
@@ -179,6 +193,7 @@ export class JsonFieldStreamDecoder {
       this.string = "value";
       this.selected = this.stack.length === 1 && this.spec.fields.includes(parent.key) && !this.seen.has(parent.key);
       if (this.selected) {
+        this.fieldText = false;
         this.found = true;
         this.seen.add(parent.key);
         this.fallback = "";
@@ -190,7 +205,16 @@ export class JsonFieldStreamDecoder {
   private stringText(value: string): void {
     if (this.string === "key") {
       if (this.key.length <= 256) this.key += value;
-    } else if (this.selected) this.output += value;
+    } else if (this.selected && value) {
+      // the separator waits for the field's first character, so an empty
+      // field never adds one
+      if (!this.fieldText) {
+        if (this.anyText && this.spec.join) this.output += this.spec.join;
+        this.fieldText = true;
+        this.anyText = true;
+      }
+      this.output += value;
+    }
   }
 
   private endString(): void {

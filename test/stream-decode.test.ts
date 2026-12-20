@@ -122,5 +122,26 @@ describe("JsonFieldStreamDecoder", () => {
     expect(normalizeStreamDecodeSpec({ fields: [] })).toBeNull();
     expect(normalizeStreamDecodeSpec(null)).toBeNull();
     expect(normalizeStreamDecodeSpec("response")).toBeNull();
+    expect(normalizeStreamDecodeSpec({ fields: ["a", "b"], join: "\n\n" })).toEqual({ fields: ["a", "b"], join: "\n\n" });
+    expect(normalizeStreamDecodeSpec({ fields: ["a"], join: "x".repeat(17) })).toEqual({ fields: ["a"] });
+    expect(normalizeStreamDecodeSpec({ fields: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] })?.fields).toEqual(["a", "b", "c", "d", "e", "f", "g", "h"]);
+  });
+
+  it("joins selected fields that have content, at any chunk boundary", () => {
+    const spec = { fields: ["head", "body", "tail"], join: "\n\n" };
+    const wire = JSON.stringify({ think: "hidden", head: "H", body: "", tail: "T \"q\"" });
+    expect(decode(spec, [...wire])).toBe('H\n\nT "q"');
+    for (let cut = 0; cut <= wire.length; cut++) expect(decode(spec, [wire.slice(0, cut), wire.slice(cut)])).toBe('H\n\nT "q"');
+    // no separator before the first field that has text
+    expect(decode(spec, [JSON.stringify({ head: "", body: "B" })])).toBe("B");
+  });
+
+  it("decodes inside a leading code fence and keeps backticked prose as prose", () => {
+    for (const wire of ['```json\n{"response":"BODY"}\n```', '```\n{"response":"BODY"}```', '  ```JSON \r\n {"response":"BODY"}']) {
+      expect(decode({ fields: ["response"] }, [...wire])).toBe("BODY");
+      for (let cut = 0; cut <= wire.length; cut++) expect(decode({ fields: ["response"] }, [wire.slice(0, cut), wire.slice(cut)])).toBe("BODY");
+    }
+    expect(decode({ fields: ["response"] }, ["`code` and ", "prose"])).toBe("`code` and prose");
+    expect(decode({ fields: ["response"] }, ["```js\nlet a = 1\n```"])).toBe("```js\nlet a = 1\n```");
   });
 });
