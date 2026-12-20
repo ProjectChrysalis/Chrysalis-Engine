@@ -8,3 +8,7 @@ updates:
     # new releases wait a week, so a hijacked release is usually pulled first
     cooldown:
       default-days: 7
+    # one pull request per run instead of one per action
+    groups:
+      actions:
+        patterns: ["*"]
